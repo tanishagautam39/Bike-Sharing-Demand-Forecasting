@@ -6,12 +6,16 @@ Run from the repository root:
 """
 
 from src.data import load_data, temporal_train_test_split, split_X_y
+from src.features import add_lag_features
 from src.train import train
 from src.evaluate import evaluate
 
 
 def main() -> None:
-    train_df, test_df = temporal_train_test_split(load_data())
+    # Build 24h-ahead lag/rolling features on the complete hourly timeline
+    # before splitting. Every feature strictly uses timestamps <= t - 24h.
+    df = add_lag_features(load_data())
+    train_df, test_df = temporal_train_test_split(df)
     X_train, y_train = split_X_y(train_df)
     X_test, y_test = split_X_y(test_df)
 

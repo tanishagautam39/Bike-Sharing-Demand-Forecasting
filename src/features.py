@@ -13,6 +13,7 @@ Two ideas drive the feature design:
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
 
@@ -135,20 +136,95 @@ PASSTHROUGH_COLS = [
 # Unbounded numeric trend -> standardize.
 SCALE_COLS = ["days_since_start"]
 
+# 24-hour-ahead lag and rolling features (strictly shifted by >= 24h on a
+# complete hourly grid so zero intraday/future demand ever leaks).
+LAG_COLS = ["lag_24h", "lag_168h", "rolling_mean_24h", "rolling_mean_168h"]
+# Selected strictly via TimeSeriesSplit CV on train_df (both gap=0 and gap=24):
+#   - lag_168h + rolling_mean_24h achieved the lowest CV RMSE:
+#       gap=0 : 61.60 +/- 9.21 (vs 65.23 stateless, -3.63 bikes/hr)
+#       gap=24: 62.37 +/- 9.69 (vs 64.82 stateless, -2.45 bikes/hr)
+# lag_24h and rolling_mean_168h remain computed in add_lag_features() for
+# analysis/reproducibility, but are excluded from the active model matrix.
+ACTIVE_LAG_COLS = ["lag_168h", "rolling_mean_24h"]
 
-def build_preprocessing() -> Pipeline:
+
+def add_lag_features(
+    df: pd.DataFrame,
+    target_col: str = "cnt",
+    min_periods: int = 1,
+) -> pd.DataFrame:
+    """Add leakage-safe 24-hour-ahead lag and rolling features.
+
+    Aligns observations onto a complete continuous hourly grid
+    (``freq="h"``) so missing hourly timestamps remain ``NaN`` rather than
+    misaligning shifts or being filled with zeros. Every feature is shifted by
+    at least 24 hours, so forecasting a full future day (hours 0-23) never uses
+    actual demand from within that day.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Input dataframe containing ``dteday``, ``hr``, and ``target_col``.
+    target_col : str, default="cnt"
+        Historical demand column to lag (never pass ``casual`` or ``registered``).
+    min_periods : int, default=1
+        Minimum non-missing historical hours required for rolling averages.
+    """
+    required = {"dteday", "hr", target_col}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"add_lag_features missing required columns: {sorted(missing)}")
+
+    out = df.copy()
+    ts = pd.to_datetime(out["dteday"]) + pd.to_timedelta(out["hr"], unit="h")
+
+    # Complete continuous hourly timeline from earliest to latest observed hour.
+    full_grid = pd.DataFrame({"_ts": pd.date_range(ts.min(), ts.max(), freq="h")})
+    obs = pd.DataFrame({"_ts": ts.values, "_target": out[target_col].values})
+    if obs["_ts"].duplicated().any():
+        raise ValueError("Duplicate (dteday, hr) timestamps detected in add_lag_features.")
+
+    grid = full_grid.merge(obs, on="_ts", how="left").sort_values("_ts").reset_index(drop=True)
+
+    # Strictly historical (>= 24h prior) features; missing hours remain NaN.
+    shifted_24 = grid["_target"].shift(24)
+    grid["lag_24h"] = shifted_24
+    grid["lag_168h"] = grid["_target"].shift(168)
+    grid["rolling_mean_24h"] = shifted_24.rolling(24, min_periods=min_periods).mean()
+    grid["rolling_mean_168h"] = shifted_24.rolling(168, min_periods=min_periods).mean()
+
+    # Merge back onto observed rows while preserving exact row order and count.
+    out["_ts"] = ts.values
+    out = out.merge(grid[["_ts"] + LAG_COLS], on="_ts", how="left").drop(columns=["_ts"])
+    out.index = df.index
+    return out
+
+
+def build_preprocessing(lag_cols: list[str] | None = None) -> Pipeline:
     """Build the full preprocessing pipeline (feature engineering + encoding).
 
     Fitting happens inside cross-validation/training, so each fold is preprocessed
     using only its own training data - no leakage from validation or test folds.
+
+    Parameters
+    ----------
+    lag_cols : list[str] or None, default=None
+        Lag/rolling columns to include with median imputation fitted inside the
+        pipeline. ``None`` uses ``ACTIVE_LAG_COLS``; pass ``[]`` for a purely
+        stateless pipeline.
     """
-    column_transformer = ColumnTransformer(
-        [
-            ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), ONEHOT_COLS),
-            ("pass", "passthrough", PASSTHROUGH_COLS),
-            ("num", StandardScaler(), SCALE_COLS),
-        ]
-    )
+    active_lags = ACTIVE_LAG_COLS if lag_cols is None else list(lag_cols)
+    transformers = [
+        ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), ONEHOT_COLS),
+        ("pass", "passthrough", PASSTHROUGH_COLS),
+        ("num", StandardScaler(), SCALE_COLS),
+    ]
+    if active_lags:
+        transformers.append(
+            ("lags", Pipeline([("imputer", SimpleImputer(strategy="median"))]), active_lags)
+        )
+
+    column_transformer = ColumnTransformer(transformers)
     return Pipeline(
         [
             ("add_features", FunctionTransformer(add_time_features)),

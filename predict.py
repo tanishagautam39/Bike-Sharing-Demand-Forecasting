@@ -8,6 +8,7 @@ Run from the repository root (after `python reproduce.py` has saved the model):
 import joblib
 
 from src.data import load_data, temporal_train_test_split, split_X_y
+from src.features import add_lag_features
 from src.train import MODEL_PATH
 
 
@@ -15,8 +16,10 @@ def main() -> None:
     # Load the model saved by reproduce.py / src.train.train().
     model = joblib.load(MODEL_PATH)
 
-    # Grab the held-out test set (data the model never saw during training).
-    _, test_df = temporal_train_test_split(load_data())
+    # Keep full historical context when computing 24h-ahead lag/rolling features
+    # (every lag strictly uses demand observed >= 24 hours before each hour).
+    df = add_lag_features(load_data())
+    _, test_df = temporal_train_test_split(df)
 
     # Pick one full day from the test set to inspect hour by hour.
     day = test_df["dteday"].iloc[len(test_df) // 2]   # a day in the middle of the test period
@@ -25,7 +28,7 @@ def main() -> None:
     X_day, y_true = split_X_y(one_day)
     y_pred = model.predict(X_day)
 
-    print(f"Predicted vs. actual hourly demand for {day}")
+    print(f"24h-ahead predicted vs. actual hourly demand for {day}")
     print("-" * 44)
     print(f"{'hour':>4} | {'predicted':>9} | {'actual':>6} | {'error':>6}")
     print("-" * 44)
