@@ -9,8 +9,10 @@ env/
 # Jupyter
 .ipynb_checkpoints/
 
-# Models (trained artifacts; regenerate with src/train.py)
+# Models (keep larger experiment artifacts ignored; allow baseline for deployment)
 models/*.joblib
+!models/model.joblib
 
-# OS
+# OS / tests
 .DS_Store
+.pytest_cache/
